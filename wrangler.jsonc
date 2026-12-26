@@ -1,0 +1,12 @@
+{
+  // The name must match the Worker's name in the Cloudflare dashboard.
+  "name": "osrs",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "assets": { "directory": "./public" },
+  "durable_objects": { "bindings": [{ "name": "GUIDE", "class_name": "Guide" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Guide"] }],
+  // Refresh levels from the official hiscores every 15 minutes.
+  "triggers": { "crons": ["*/15 * * * *"] }
+}
