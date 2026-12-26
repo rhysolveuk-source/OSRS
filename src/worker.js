@@ -4,7 +4,9 @@ import { PLAYER, mergeLive, readDink, readHiscores } from "./match.js";
 
 const HISCORES = `https://secure.runescape.com/m=hiscore_oldschool_ironman/index_lite.json?player=${PLAYER}`;
 const YEAR = 365 * 24 * 3600;
-const MIN_PASSWORD = 10;
+// A 4-digit PIN has only 10,000 options, so wrong tries are capped for each visitor and for the whole site.
+const TRIES_PER_IP = 5, IP_WINDOW = 3600_000;
+const TRIES_PER_DAY = 20, DAY = 24 * 3600_000;
 const enc = new TextEncoder();
 
 const json = (data, status = 200, headers = {}) =>
@@ -21,12 +23,14 @@ async function same(a, b) {
   return crypto.subtle.timingSafeEqual(await hmac(key, a), await hmac(key, b));
 }
 
-const ready = (env) => (env.EDIT_PASSWORD ?? "").length >= MIN_PASSWORD;
-async function signedIn(request, env) {
+const ready = (env) => /^\d{4}$/.test(env.EDIT_PASSWORD ?? "");
+/** The random key keeps cookies unforgeable. Including the PIN signs every device out when it changes. */
+const sign = async (guide, env, exp) => hex(await hmac(await guide.sessionKey(), `guide-session:${exp}:${env.EDIT_PASSWORD}`));
+async function signedIn(request, env, guide) {
   if (!ready(env)) return false;
   const [exp, sig] = (/(?:^|;\s*)guide=([^;]+)/.exec(request.headers.get("cookie") ?? "")?.[1] ?? "").split(".");
   if (!sig || !(Number(exp) > Date.now() / 1000)) return false;
-  return same(sig, hex(await hmac(env.EDIT_PASSWORD, `guide-session:${exp}`)));
+  return same(sig, await sign(guide, env, exp));
 }
 
 /** Reads at most `max` bytes, so nobody can fill the Worker's memory. */
@@ -54,7 +58,7 @@ export default {
       }
       if (!path.startsWith("/api/")) return new Response("Not found", { status: 404 });
 
-      const me = await signedIn(request, env);
+      const me = await signedIn(request, env, guide);
       if (request.method === "GET" && path === "/api/state") {
         const etag = `"${await guide.version()}-${me ? 1 : 0}-${ready(env) ? 1 : 0}"`;
         if (request.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { etag, "cache-control": "no-cache" } });
@@ -67,12 +71,14 @@ export default {
       let data; try { data = await body.json(); } catch { return json({ error: "Send JSON" }, 400); }
 
       if (path === "/api/login") {
-        if (!ready(env)) return json({ error: `Set EDIT_PASSWORD in Cloudflare first (${MIN_PASSWORD} characters or more).` }, 503);
+        if (!ready(env)) return json({ error: "Set EDIT_PASSWORD to 4 digits in Cloudflare first." }, 503);
         const ip = request.headers.get("cf-connecting-ip") ?? "local";
-        if (!(await guide.mayTry(ip))) return json({ error: "Too many wrong tries. Wait 15 minutes." }, 429);
-        if (!(await same(String(data?.password ?? ""), env.EDIT_PASSWORD))) return json({ error: "That password isn't right." }, 401);
+        const pinId = hex(await hmac(await guide.sessionKey(), `pin:${env.EDIT_PASSWORD}`));
+        const wait = await guide.tryPin(ip, pinId);
+        if (wait) return json({ error: wait === "ip" ? "Too many wrong tries. Wait an hour." : "Too many wrong tries on this site today. Try again tomorrow, or change the PIN in Cloudflare." }, 429);
+        if (!(await same(String(data?.pin ?? ""), env.EDIT_PASSWORD))) return json({ error: "That PIN isn't right." }, 401);
         await guide.clearTries(ip);
-        const exp = Math.floor(Date.now() / 1000) + YEAR, sig = hex(await hmac(env.EDIT_PASSWORD, `guide-session:${exp}`));
+        const exp = Math.floor(Date.now() / 1000) + YEAR, sig = await sign(guide, env, exp);
         return json({ ok: true }, 200, { "set-cookie": `guide=${exp}.${sig}; Path=/; Max-Age=${YEAR}; HttpOnly; Secure; SameSite=Strict` });
       }
       if (path === "/api/logout") return json({ ok: true }, 200, { "set-cookie": "guide=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict" });
@@ -118,8 +124,10 @@ export class Guide extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS log (n INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, text TEXT NOT NULL)");
     if (!this.kv.get("live")) this.kv.put("live", SNAPSHOT);
     if (!this.kv.get("dink")) this.newDinkToken();
+    if (!this.kv.get("sessionKey")) this.kv.put("sessionKey", hex(crypto.getRandomValues(new Uint8Array(32))));
   }
   bump() { this.kv.put("version", (this.kv.get("version") ?? 0) + 1); }
+  sessionKey() { return this.kv.get("sessionKey"); }
   version() { return this.kv.get("version") ?? 0; }
   newDinkToken() { this.kv.put("dink", hex(crypto.getRandomValues(new Uint8Array(24)))); this.kv.delete("dinkAt"); this.bump(); }
   async isDinkToken(t) { return same(String(t), this.kv.get("dink")); }
@@ -156,12 +164,23 @@ export class Guide extends DurableObject {
     this.bump();
   }
 
-  mayTry(ip) {
-    const now = Date.now(), all = this.kv.get("tries") ?? {};
-    for (const k in all) if (now - all[k].since > 15 * 60_000) delete all[k];
-    const t = (all[ip] ??= { n: 0, since: now }); t.n++;
-    this.kv.put("tries", Object.fromEntries(Object.entries(all).slice(-500)));
-    return t.n <= 10;
+  /** Counts a try before the PIN is checked, so parallel guesses can't slip past. Returns "ip" or "site" when blocked. */
+  tryPin(ip, pinId) {
+    const now = Date.now();
+    let t = this.kv.get("tries");
+    if (t?.pinId !== pinId) t = { pinId, site: { n: 0, since: now }, ips: {} }; // a new PIN starts a clean count
+    if (now - t.site.since > DAY) t.site = { n: 0, since: now };
+    for (const k in t.ips) if (now - t.ips[k].since > IP_WINDOW) delete t.ips[k];
+    const mine = (t.ips[ip] ??= { n: 0, since: now });
+    const blocked = mine.n >= TRIES_PER_IP ? "ip" : t.site.n >= TRIES_PER_DAY ? "site" : null;
+    if (!blocked) { mine.n++; t.site.n++; }
+    this.kv.put("tries", t);
+    return blocked;
   }
-  clearTries(ip) { const all = this.kv.get("tries") ?? {}; delete all[ip]; this.kv.put("tries", all); }
+  clearTries(ip) {
+    const t = this.kv.get("tries");
+    if (!t) return;
+    delete t.ips[ip]; t.site.n = Math.max(0, t.site.n - 1);
+    this.kv.put("tries", t);
+  }
 }
